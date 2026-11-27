@@ -1,0 +1,8 @@
+# Generated, cached and dead-end files, which are not part of this deposit.
+__pycache__/
+data/
+logs/
+models/
+*.npy
+*.parquet
+attic/
