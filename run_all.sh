@@ -1,9 +1,11 @@
 #!/bin/bash
 # The one reproduction command. Run on the UTwente cluster login node from ~/projects/ecg-af-stable-score:
 #   bash code/run_all.sh
-# It checks the prerequisites and submits the whole pipeline as SLURM jobs in dependency order: the cohort; the
-# reference CNN and the proposed objective, five seeds each; the ablation and the comparator arms; the swing
-# measures, the paired comparisons and the calibration; then the figures and tables. The settings of the method
+# It checks the prerequisites and submits the whole pipeline as 40 SLURM jobs in dependency order: the cohort; the
+# reference CNN and the proposed objective, five seeds each, the ablation and the comparator arms, each as one
+# two-task array (folds 0 to 2, folds 3 and 4); one job for inference averaging and the ensembles; one for the
+# swing measures, one for the paired comparisons and one for the calibration; then the figures and tables. The
+# job count stays under the cluster's limit of 100 submitted jobs per user. The settings of the method
 # (additive stability term, beta 0.3) and of the augmentation-consistency arm (strength 0.25, weight 0.3) were
 # chosen on fold-0 validation and are fixed here.
 set -euo pipefail
@@ -15,13 +17,12 @@ ENV_TARBALL="${ENV_TARBALL:-$HOME/envs/ecg-af-stable-score_env.tgz}"
 cd "$PROJ"; mkdir -p logs
 MODELS="$HOME/models/ecg-af-stable-score"
 METHOD="--mode additive --alpha 0 --beta 0.3 --report-test"
-ALL=""
 
-# train <tag> <dependency or ""> [env assignments...]: one five-fold array of code/hpc/train.slurm
+# train <tag> <dependency or ""> [env assignments...]: the five folds of code/hpc/train.slurm as a two-task array
 train() {
   local tag=$1 dep=$2; shift 2
   local d=(); [ -n "$dep" ] && d=(--dependency=afterok:$dep)
-  env TAG="$tag" "$@" sbatch --parsable "${d[@]}" --array=0-4 code/hpc/train.slurm
+  env TAG="$tag" FOLD_GROUPS="0 1 2;3 4" "$@" sbatch --parsable "${d[@]}" --array=0-1 code/hpc/train.slurm
 }
 # after <job> <script> [env assignments...]: one job of a CPU script after <job>
 after() {
@@ -47,26 +48,24 @@ JOB[contrast_ft]=$(train contrast_ft "$PRE" TRAIN_ARGS="--init $MODELS/contrast_
 JOB[agematched]=$(train agematched "$COHORT" TRAIN_ARGS="--age-matched")
 JOB[ageinput]=$(train ageinput "$COHORT" TRAIN_ARGS="--age-offset")
 
-JOB[avg_baseline]=$(after "${JOB[baseline]}" arms.slurm ARM=average SRC=baseline TAG=avg_baseline)
-JOB[avg_stable_add_b0.3]=$(after "${JOB[stable_add_b0.3]}" arms.slurm ARM=average SRC=stable_add_b0.3 TAG=avg_stable_add_b0.3)
-DEP_ENS_B="${JOB[baseline]}"; DEP_ENS_M="${JOB[stable_add_b0.3]}"
-for s in 1 2 3 4; do DEP_ENS_B="$DEP_ENS_B:${JOB[baseline_s$s]}"; DEP_ENS_M="$DEP_ENS_M:${JOB[stable_add_b0.3_s$s]}"; done
-JOB[ens5_baseline]=$(after "$DEP_ENS_B" arms.slurm ARM=ensemble TAG=ens5_baseline \
-  SRC="baseline baseline_s1 baseline_s2 baseline_s3 baseline_s4")
-JOB[ens5_stable_add_b0.3]=$(after "$DEP_ENS_M" arms.slurm ARM=ensemble TAG=ens5_stable_add_b0.3 \
-  SRC="stable_add_b0.3 stable_add_b0.3_s1 stable_add_b0.3_s2 stable_add_b0.3_s3 stable_add_b0.3_s4")
+TRAINED=""; for t in "${!JOB[@]}"; do echo "submitted $t: job ${JOB[$t]}"; TRAINED="$TRAINED:${JOB[$t]}"; done
+TRAINED="${TRAINED#:}"
+ENS_B="baseline,baseline_s1,baseline_s2,baseline_s3,baseline_s4"
+ENS_M="stable_add_b0.3,stable_add_b0.3_s1,stable_add_b0.3_s2,stable_add_b0.3_s3,stable_add_b0.3_s4"
+ARMS=$(after "$TRAINED" arms.slurm SPECS="average:avg_baseline:baseline average:avg_stable_add_b0.3:stable_add_b0.3 \
+ensemble:ens5_baseline:$ENS_B ensemble:ens5_stable_add_b0.3:$ENS_M")
+echo "submitted averaging and ensembles: job $ARMS"
 
-for t in "${!JOB[@]}"; do
-  echo "submitted $t: job ${JOB[$t]}"
-  ALL="$ALL:$(after "${JOB[$t]}" swing.slurm TAG="$t")"
-done
+SWING=$(after "$TRAINED:$ARMS" swing.slurm \
+  TAGS="${!JOB[*]} avg_baseline avg_stable_add_b0.3 ens5_baseline ens5_stable_add_b0.3")
+PAIRS=""
 for arm in baseline stable_ce mcdrop cons contrast_ft agematched ageinput avg_baseline ens5_baseline; do
-  ALL="$ALL:$(after "${JOB[stable_add_b0.3]}:${JOB[$arm]}" compare.slurm TAG=stable_add_b0.3 REF=$arm)"
+  PAIRS="$PAIRS stable_add_b0.3:$arm"
 done
-ALL="$ALL:$(after "${JOB[avg_stable_add_b0.3]}:${JOB[avg_baseline]}" compare.slurm TAG=avg_stable_add_b0.3 REF=avg_baseline)"
-ALL="$ALL:$(after "${JOB[ens5_stable_add_b0.3]}:${JOB[ens5_baseline]}" compare.slurm TAG=ens5_stable_add_b0.3 REF=ens5_baseline)"
-for t in baseline stable_add_b0.3 stable_ce; do
-  ALL="$ALL:$(after "${JOB[$t]}" arms.slurm ARM=calibrate TAG=$t)"
-done
-REPORT=$(sbatch --parsable --dependency=afterok${ALL} code/hpc/report.slurm)
-echo "submitted swing, comparison and calibration jobs; figures and tables job $REPORT"
+PAIRS="${PAIRS# } avg_stable_add_b0.3:avg_baseline ens5_stable_add_b0.3:ens5_baseline"
+COMPARE=$(after "$TRAINED:$ARMS" compare.slurm PAIRS="$PAIRS")
+CALIB=$(after "${JOB[baseline]}:${JOB[stable_add_b0.3]}:${JOB[stable_ce]}" arms.slurm \
+  SPECS="calibrate:baseline calibrate:stable_add_b0.3 calibrate:stable_ce")
+echo "submitted swing job $SWING, comparison job $COMPARE, calibration job $CALIB"
+REPORT=$(sbatch --parsable --dependency=afterok:$SWING:$COMPARE:$CALIB code/hpc/report.slurm)
+echo "submitted figures and tables job $REPORT"
