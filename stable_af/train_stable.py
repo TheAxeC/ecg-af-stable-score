@@ -17,6 +17,9 @@ With --teacher (predictions.parquet of stable_af.train_teacher for the same fold
 training ECG is also fitted to its patient's cross-fitted teacher probability (stable_af.objective, distill).
 With --mode interval every same-patient pair of a batch enters the stability term with its interval, and the
 growth b of the squared difference per year is a running mean (rate 0.01) of the batches' slopes, floored at 0.
+With --mode tolerance a pair's score difference up to --tolerance c is free; with --mode directed an AF patient's
+lower score is pulled up to the higher and a no-AF patient's higher score down to the lower; with --mode soft_rank
+the term acts on the ECGs' soft ranks among the batch's other patients, at --rank-temperature (stable_af.objective).
 With --init the network starts from a saved checkpoint (model.pt of an earlier run). With --tau2-running r the
 detached ratio divides by a running mean of the batches' tau2 (rate r, started at the first batch's value)
 instead of each batch's own tau2, so a batch with few same-age patients cannot make the penalty spike.
@@ -107,6 +110,10 @@ def main(argv=None):
     ap.add_argument("--alpha", type=float, default=1.0, help="weight of the within-age ranking term")
     ap.add_argument("--beta", type=float, default=1.0, help="weight of the stability term")
     ap.add_argument("--mode", choices=MODES, default="ratio")
+    ap.add_argument("--tolerance", type=float, default=0.0,
+                    help="score difference of a pair (logit units) left free by --mode tolerance")
+    ap.add_argument("--rank-temperature", type=float, default=0.1,
+                    help="temperature of --mode soft_rank, in units of the batch's score standard deviation")
     ap.add_argument("--rank-bank", action="store_true",
                     help="rank each batch patient against every other-label training patient in a memory bank")
     ap.add_argument("--age-offset", action="store_true",
@@ -267,7 +274,8 @@ def main(argv=None):
             loss, terms = stable_loss(logits.float(), y, pid, age_p, y_p, pairs, args.alpha, args.beta,
                                       args.bandwidth, args.mode, bank, slot, target, args.distill, gaps, slope,
                                       tau2_run if args.tau2_running else None,
-                                      model.last_z.float() if args.pinned else None)
+                                      model.last_z.float() if args.pinned else None, args.tolerance,
+                                      args.rank_temperature)
             if args.tau2_running and float(terms["tau2"]) > 0:
                 t2 = float(terms["tau2"])
                 tau2_run = t2 if tau2_run is None else (1 - args.tau2_running) * tau2_run + args.tau2_running * t2

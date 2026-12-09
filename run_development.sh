@@ -42,6 +42,34 @@ val() {
   ALL="$ALL:$v"
 }
 
+# The AUPRC round, submitted alone with ROUND=auprc bash code/run_development.sh: the tolerance and the directed
+# stability term on all five folds, validation only (the AUPRC cost of the additive term shows in the five-fold
+# validation mean and not on fold 0 alone), each a two-task array like run_all.sh's training jobs. A variant is
+# compared with the five-fold validation means of stable_ce and stable_add_b0.3 to stable_add_b0.3_s4.
+auprc() {
+  local tag=$1 args=$2 j
+  j=$(MODULE=train_stable TAG=$tag TRAIN_ARGS="--alpha 0 $args" FOLD_GROUPS="0 1 2;3 4" sbatch --parsable --array=0-1 code/hpc/train.slurm)
+  echo "submitted $tag: job $j"
+}
+if [ "${ROUND:-}" = auprc ]; then
+  auprc dev10_tol0.5_b0.3 "--mode tolerance --tolerance 0.5 --beta 0.3"
+  auprc dev10_tol1_b0.3 "--mode tolerance --tolerance 1 --beta 0.3"
+  auprc dev10_tol0.5_b1 "--mode tolerance --tolerance 0.5 --beta 1"
+  auprc dev10_dir_b0.3 "--mode directed --beta 0.3"
+  auprc dev10_dir_b0.6 "--mode directed --beta 0.6"
+  exit 0
+fi
+# The soft-rank round, submitted alone with ROUND=rank bash code/run_development.sh: the stability term on soft
+# ranks, five folds, validation only. In rank units the additive term's weight 0.3 corresponds to about 12 (the
+# score SD of 1.86 against about 0.29 for ranks), so the weights bracket it.
+if [ "${ROUND:-}" = rank ]; then
+  auprc dev11_rank_t0.1_b10 "--mode soft_rank --rank-temperature 0.1 --beta 10"
+  auprc dev11_rank_t0.1_b30 "--mode soft_rank --rank-temperature 0.1 --beta 30"
+  auprc dev11_rank_t0.1_b100 "--mode soft_rank --rank-temperature 0.1 --beta 100"
+  auprc dev11_rank_t0.3_b30 "--mode soft_rank --rank-temperature 0.3 --beta 30"
+  exit 0
+fi
+
 # The reference CNN: the batch-256 five-fold run and the fold-0 tuning sweep around it (batch 64 is the default now).
 BS256=$(TAG=baseline_bs256 TRAIN_ARGS="--batch-size 256" sbatch --parsable --array=0-4 code/hpc/train.slurm)
 echo "submitted baseline_bs256: job $BS256"

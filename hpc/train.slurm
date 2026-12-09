@@ -60,12 +60,14 @@ export PYTHONPATH="$PROJ/code:$PYTHONPATH"
 cd "$PROJ"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
+stage_lock "$PARQUET"
 echo "[$TAG $(date +%T)] staging parquet and index"
 cp "$PARQUET" "$SCRATCH/ecgs.parquet"
 cp "$INDEX" "$SCRATCH/index.parquet"
 echo "[$TAG $(date +%T)] building the signal array"
 $PY -u -m stable_af.cohort signals "$SCRATCH/ecgs.parquet" "$SCRATCH/signals.npy" --workers "${SLURM_CPUS_PER_TASK:-8}"
 rm "$SCRATCH/ecgs.parquet"
+stage_unlock
 
 for FOLD in "${FOLDS[@]}"; do
   ARGS="${TRAIN_ARGS:-}"; ARGS="${ARGS//\{fold\}/$FOLD}"; read -r -a EXTRA <<< "$ARGS"

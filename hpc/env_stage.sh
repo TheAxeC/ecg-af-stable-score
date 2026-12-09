@@ -18,7 +18,9 @@ if [ ! -f "$STAGE/$ENV_NAME.ready" ] || [ "$ENV_TARBALL" -nt "$STAGE/$ENV_NAME.r
 fi
 touch "$STAGE/$ENV_NAME.ready"
 flock -u 9
-export PY=/usr/bin/python3
+# -S keeps the node's system site-packages off sys.path, so every import comes from the env: a node whose system
+# python ships matplotlib has a regular mpl_toolkits package there that would win over the env's copy.
+export PY="/usr/bin/python3 -S"
 # The env's site-packages folder is named after the python that built it (the login node's system python);
 # the node's system python must be the same minor version, or the compiled packages will not import.
 ENV_PY=$(ls "$STAGE/$ENV_NAME/lib" | grep -m1 '^python3\.')

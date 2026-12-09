@@ -148,3 +148,53 @@ def test_stability_terms_use_the_given_score_when_one_is_passed():
     _, t = stable_loss(logits, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "additive", stab_score=z)
     assert np.isclose(float(t["V"]), (0.4 ** 2 + 0.4 ** 2) / 2 / 2, atol=1e-6)
     assert np.isclose(float(t["ce"]), float(torch.nn.functional.cross_entropy(logits, y)), atol=1e-6)
+
+
+def test_tolerance_term_penalises_only_the_excess_over_the_tolerance():
+    logits, y, pid, age_p, y_p, pairs = _batch()
+    tol = stable_loss(logits, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "tolerance", tolerance=0.6)[1]
+    # pair differences 1.0 and 0.5: only 0.4 of the first exceeds the tolerance
+    assert np.isclose(float(tol["stab"]), (0.4 ** 2 + 0.0) / 2 / 2, atol=1e-6)
+    zero = stable_loss(logits, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "tolerance", tolerance=0.0)[1]
+    add = stable_loss(logits, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "additive")[1]
+    assert np.isclose(float(zero["stab"]), float(add["stab"]), atol=1e-7)
+
+
+def _stab_grad(mode):
+    def grad(beta):
+        logits, y, pid, age_p, y_p, pairs = _batch()
+        logits = logits.clone().requires_grad_(True)
+        loss, _ = stable_loss(logits, y, pid, age_p, y_p, pairs, 0.0, beta, 5.0, mode)
+        loss.backward()
+        return logits.grad[:, 1] - logits.grad[:, 0]
+    return grad(1.0) - grad(0.0)
+
+
+def test_directed_term_moves_only_the_score_the_label_does_not_support():
+    logits, y, pid, age_p, y_p, pairs = _batch()
+    d = stable_loss(logits, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "directed")[1]
+    a = stable_loss(logits, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "additive")[1]
+    assert np.isclose(float(d["stab"]), float(a["stab"]), atol=1e-7)
+    g = _stab_grad("directed")
+    # AF pair (scores 2 and 1): only the lower ECG moves, and upwards; no-AF pair (0 and 0.5): only the higher, downwards
+    assert float(g[0]) == 0.0 and float(g[1]) < 0.0
+    assert float(g[2]) == 0.0 and float(g[3]) > 0.0
+    assert float(g[4]) == 0.0
+    ga = _stab_grad("additive")
+    assert float(ga[0]) > 0.0 and float(ga[1]) < 0.0
+
+
+def test_soft_rank_term_ignores_scale_and_shift_and_rises_with_rank_distance():
+    logits, y, pid, age_p, y_p, pairs = _batch()
+    base = float(stable_loss(logits, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "soft_rank")[1]["stab"])
+    moved = logits.clone(); moved[:, 1] = 3.0 * moved[:, 1] - 2.0
+    assert np.isclose(float(stable_loss(moved, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "soft_rank")[1]["stab"]), base, rtol=1e-5)
+    closer = logits.clone(); closer[1, 1] = 1.9
+    assert float(stable_loss(closer, y, pid, age_p, y_p, pairs, 0.0, 1.0, 5.0, "soft_rank")[1]["stab"]) < base
+
+
+def test_soft_rank_gradient_has_no_component_along_the_score_scale():
+    logits, y, pid, age_p, y_p, pairs = _batch()
+    g = _stab_grad("soft_rank")
+    s = logits[:, 1] - logits[:, 0]
+    assert abs(float((g * s).sum())) < 1e-5 and abs(float(g.sum())) < 1e-5

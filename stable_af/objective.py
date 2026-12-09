@@ -18,6 +18,14 @@ patient i's logits in the batch, a_i the patient's age and k(d) = exp(-d^2 / (2 
     interval        L = CE + alpha rank + beta V_int, on every same-patient pair of the batch at any interval:
                     V_int = mean over pairs of max((s_t - s_t')^2 - b d, 0) / 2, d the interval in years and b the
                     growth of the squared difference per year, estimated from the training pairs (no gradient)
+    tolerance       L = CE + alpha rank + beta V_tol, V_tol = mean over pairs of max(|s_t - s_t'| - c, 0)^2 / 2: a
+                    pair's difference up to the tolerance c (logit units) is free, and only the excess is penalised
+    directed        L = CE + alpha rank + beta V_dir, V_dir the value of V with the gradient on one ECG of each pair:
+                    for an AF patient the lower score is pulled up to sg(the higher), for a no-AF patient the higher
+                    is pulled down to sg(the lower)
+    soft_rank       L = CE + alpha rank + beta V_rank, V_rank = mean over pairs of (r_t - r_t')^2 / 2, r_e the soft rank
+                    of ECG e among the batch's ECGs of other patients: r_e = mean_j sigmoid((s_e - s_j) / (T sd)),
+                    sd the standard deviation of the batch's scores (with gradient) and T the rank temperature
 
 The interval form penalises the variation a pair shows beyond what its interval accounts for. Variation that
 grows with the time between two ECGs (a patient's progression) is left to the score, and the short-interval
@@ -38,6 +46,18 @@ loss adds gamma times the binary cross-entropy of sigmoid(s_e) against q_e:
 
     distill    mean over the batch's ECGs of BCE(sigmoid(s_e), q_e)
 
+The additive term pulls both ECGs of a pair together, so an AF patient's strongest ECG is pulled down towards
+the weaker one, which lowers the scores at the top of the ranking that AUPRC is measured on. The tolerance form
+leaves the small differences of a pair alone, so the term does not shrink every score towards one value; the
+directed form makes a pair agree on the score that the patient's label supports, so it pulls no AF score down
+and no no-AF score up. With c = 0 the tolerance form is the additive form, and the directed form has the
+additive form's value with half its gradient.
+
+The soft-rank form does not change when every score is scaled or shifted, and its gradient has no component along
+that direction, so it can be lowered only by changing the order of the scores: a patient's ECGs move closer in
+rank among the other patients. In rank units the sparse tail of high scores, where an AF patient's two ECGs can be
+far apart in logit, weighs less than in the additive form.
+
 V / tau2 is one minus the age-conditional reliability of the batch. The ratio form can lower it by spreading
 the patient means apart, since its gradient also flows through tau2. The detached form keeps the value
 scale-free but takes the gradient through V only, so the penalty keeps its strength relative to the current
@@ -48,7 +68,7 @@ fixed weight and can be lowered by shrinking every score towards one value.
 import torch
 import torch.nn.functional as F
 
-MODES = ("ratio", "ratio_detached", "additive", "interval")
+MODES = ("ratio", "ratio_detached", "additive", "interval", "tolerance", "directed", "soft_rank")
 
 
 def age_kernel(age, bandwidth):
@@ -123,14 +143,15 @@ def within_age_contrast(z, y, pid, age, bandwidth, temperature):
 
 
 def stable_loss(logits, y, pid, age_p, y_p, pairs, alpha, beta, bandwidth, mode="ratio", bank=None, slot=None,
-                target=None, gamma=0.0, gaps=None, slope=0.0, tau2_ref=None, stab_score=None):
+                target=None, gamma=0.0, gaps=None, slope=0.0, tau2_ref=None, stab_score=None, tolerance=0.0, rank_temperature=0.1):
     """logits (N, 2); y (N,) ECG labels; pid (N,) patient index 0..P-1; age_p, y_p (P,) patient age and
     label; pairs (Q, 2) ECG positions of same-patient pairs within the window. With bank (PatientBank) and
     slot (P,) the bank rows of the batch patients, the rank term is bank_rank. With target (N,) teacher
     probabilities, gamma weights the distillation term. In the interval mode gaps (Q,) holds each pair's interval in
     years and slope the running growth b. tau2_ref (float) replaces the batch's tau2 as the denominator of the
     detached ratio. With stab_score (N,), the patient means, tau2 and V are computed on it instead of the AF
-    logit (the standardised score of stable_af.model.PinnedScoreNet). Returns the loss and its terms."""
+    logit (the standardised score of stable_af.model.PinnedScoreNet). tolerance is c of the tolerance mode, rank_temperature T of the soft_rank mode. Returns the
+    loss and its terms."""
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
     score = logits[:, 1] - logits[:, 0]
@@ -157,6 +178,19 @@ def stable_loss(logits, y, pid, age_p, y_p, pairs, alpha, beta, bandwidth, mode=
     elif mode == "interval":
         stab = torch.relu(diff2 - slope * gaps).mean() / 2.0
         batch_slope = pair_slope(diff2.detach(), gaps)
+    elif mode == "tolerance":
+        diff = score[pairs[:, 0]] - score[pairs[:, 1]]
+        stab = (torch.relu(diff.abs() - tolerance) ** 2).mean() / 2.0
+    elif mode == "directed":
+        a, b = score[pairs[:, 0]], score[pairs[:, 1]]
+        hi, lo = torch.maximum(a, b), torch.minimum(a, b)
+        af = y[pairs[:, 0]] == 1
+        stab = torch.where(af, (hi.detach() - lo) ** 2, (hi - lo.detach()) ** 2).mean() / 2.0
+    elif mode == "soft_rank":
+        z = (score[:, None] - score[None, :]) / (rank_temperature * score.std().clamp_min(1e-6))
+        other = (pid[:, None] != pid[None, :]).to(score.dtype)
+        r = (torch.sigmoid(z) * other).sum(dim=1) / other.sum(dim=1).clamp_min(1.0)
+        stab = ((r[pairs[:, 0]] - r[pairs[:, 1]]) ** 2).mean() / 2.0
     elif mode == "ratio":
         stab = v / tau2.clamp_min(1e-6)
     elif mode == "ratio_detached":

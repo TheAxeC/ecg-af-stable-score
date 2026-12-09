@@ -31,6 +31,7 @@ source "$PROJ/code/hpc/scratch.sh"
 export PYTHONPATH="$PROJ/code:$PYTHONPATH"
 cd "$PROJ"
 
+stage_lock "$PARQUET"
 echo "[cohort $(date +%T)] staging $(du -h "$PARQUET" | cut -f1) parquet to $SCRATCH"
 t0=$(date +%s); cp "$PARQUET" "$SCRATCH/ecgs.parquet"; t1=$(date +%s)
 echo "[cohort $(date +%T)] staged in $((t1 - t0)) s ($(( $(stat -c %s "$SCRATCH/ecgs.parquet") / 1000000 / (t1 - t0 + 1) )) MB/s)"
