@@ -24,7 +24,6 @@
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=64G
 #SBATCH --time=24:00:00
-#SBATCH --exclude=ctit088
 #SBATCH --output=logs/%x_%A_%a.out
 set -euo pipefail
 PROJ="${SLURM_SUBMIT_DIR:-$PWD}"

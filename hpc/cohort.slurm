@@ -13,8 +13,9 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=06:00:00
-#SBATCH --exclude=ctit088,caserta
 #SBATCH --output=logs/%x_%j.out
+#SBATCH --open-mode=append
+#SBATCH --requeue
 set -euo pipefail
 PROJ="${SLURM_SUBMIT_DIR:-$PWD}"
 PARQUET="${ML4AF_PARQUET:-$HOME/data/ml4af/ML4AF-FAIR-Z2025124-ecgs.snappy.parquet}"
@@ -28,6 +29,28 @@ if [ ! -f "$PARQUET" ]; then
 fi
 source "$PROJ/code/hpc/env_stage.sh"
 source "$PROJ/code/hpc/scratch.sh"
+# The job needs node-local room for the parquet file plus the signal array it builds (39523360128 bytes for this
+# cohort). On a node with less free space it moves itself: a helper job adds this node to the job's exclusion list
+# while the job waits held in the queue, then releases it. After five moves it stops.
+NEED=$(( $(stat -c %s "$PARQUET") + 39523360128 + 2000000000 ))
+FREE=$(( $(df -B1 --output=avail "$SR" | tail -1) ))
+if [ "$FREE" -lt "$NEED" ]; then
+  NODE=$(hostname -s); ME=$SLURM_JOB_ID
+  if [ "${SLURM_RESTART_COUNT:-0}" -ge 5 ]; then
+    echo "ERROR: $NODE has $((FREE / 1000000000)) GB free on $SR, $((NEED / 1000000000)) GB needed, after five moves; set SCRATCH_ROOT to a larger disk" >&2
+    exit 1
+  fi
+  echo "[cohort $(date +%T)] $NODE has $((FREE / 1000000000)) GB free on $SR, $((NEED / 1000000000)) GB needed: moving to another node"
+  sbatch --partition="$SLURM_JOB_PARTITION" ${SLURM_JOB_QOS:+--qos="$SLURM_JOB_QOS"} --mem=100M --time=00:05:00 \
+    --job-name=stableaf-cohort-move --output="$PROJ/logs/%x_%j.out" --wrap "
+      for i in \$(seq 1 60); do scontrol show job $ME | grep -q 'JobState=PENDING' && break; sleep 2; done
+      EX=\$(scontrol show job $ME | grep -o 'ExcNodeList=[^ ]*' | cut -d= -f2); [ \"\$EX\" = '(null)' ] && EX=
+      scontrol update JobId=$ME ExcNodeList=\"\${EX:+\$EX,}$NODE\"
+      scontrol release $ME"
+  scontrol requeuehold "$ME"
+  sleep 300
+  exit 0
+fi
 export PYTHONPATH="$PROJ/code:$PYTHONPATH"
 cd "$PROJ"
 

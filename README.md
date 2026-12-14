@@ -7,7 +7,7 @@ This folder is self-contained: the cohort cache, the patient folds, the baseline
 ## Prerequisites
 
 - The cohort file `ML4AF-FAIR-Z2025124-ecgs.snappy.parquet`, obtained under its data-transfer agreement, at `~/data/ml4af/` or at the path in `ML4AF_PARQUET`.
-- The packed Python env, built once on the UTwente cluster login node: `bash -l code/hpc/env_build.sh`.
+- The packed Python env, built once on the cluster login node: `bash -l code/hpc/env_build.sh`. It carries its own CPython 3.12.3 (`hpc/python.sh`) and the exact packages of `hpc/requirements-lock.txt`.
 - For the external validation, MIMIC-IV-ECG v1.0 (`record_list.csv`, `machine_measurements.csv` and the records zip) at `~/data/mimic-ecg/` or `MIMIC_ECG_DIR`, and MIMIC-IV v3.1 (`hosp/diagnoses_icd.csv.gz`, `hosp/admissions.csv.gz`, `hosp/patients.csv.gz`) at `~/data/mimic-iv/` or `MIMIC_IV_DIR`, both from PhysioNet under its credentialed access.
 
 ## Reproduce
@@ -24,11 +24,30 @@ A training run gives the same result on the same GPU model and a slightly differ
 
 The settings that `run_all.sh` fixes were chosen on fold-0 validation. `bash code/run_development.sh`, run after `run_all.sh`, submits those development runs and applies the choice rule to them; `python -m stable_af.choose results` applies the rule to the committed results.
 
+## Running on another cluster
+
+`run_all.sh` reads its cluster settings from environment variables, each with the University of Twente value as its default (`code/hpc/cluster.sh`), and stops before it submits anything when one of them does not exist on the cluster it runs on:
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `GPU_PARTITION` | `main-gpu` | partition of the GPU jobs |
+| `GPU_GRES` | `gpu:1` | GPU request of each GPU job; empty: the `--gres` line of each job script |
+| `GPU_CONSTRAINT` | empty | node feature of the GPU jobs (the GPU model); empty: any node |
+| `GPU_EXCLUDE` | `ctit088` | nodes the GPU jobs avoid; empty: none |
+| `CPU_PARTITION` | `main-cpu` | partition of the jobs that use no GPU; empty: the `--partition` line of each job script |
+| `SLURM_QOS` | empty | quality of service of every job; empty: the cluster default |
+| `SCRATCH_ROOT` | `/local` | node-local disk the jobs stage the environment and work on |
+| `ENV_PYTHON` | `/usr/bin/python3` | the Python that builds the packed environment and runs it on the nodes |
+
+For example: `GPU_PARTITION=gpu GPU_EXCLUDE= CPU_PARTITION=cpu SCRATCH_ROOT=/scratch bash code/run_all.sh`. `ENV_PYTHON` must be the same minor version on the login node, where the environment is built, and on the compute nodes; a job stops on a node where it is not. The cohort job copies the 18 GB cohort file to node-local disk and therefore avoids the University of Twente node `caserta`, whose `/local` has 16 GB free; `run_all.sh` adds that exclusion only when the cluster has a node of that name.
+
+
 ## Layout
 
 - `stable_af/cohort.py`: the cohort index (patient order, first-ECG flag, days since the previous ECG), the five patient folds (each a 7:1:2 train, validation and test split, a fixed function of `PatNR` and a seed) and the int16 signal array of shape (ECGs, 8 leads, 5000 samples).
 - `hpc/cohort.slurm`: builds the index and the aggregate summary `results/cohort/cohort_summary.json`, and checks the signal array build. `hpc/cohort_summary.slurm` writes that summary again from an existing index (counts, age bands, sex, age and ECGs per patient).
-- `hpc/env_build.sh`, `hpc/requirements.txt`, `hpc/env_stage.sh`, `hpc/scratch.sh`: the packed env, its pinned package versions and the node-local scratch every job uses.
+- `hpc/cluster.sh`: the cluster settings `run_all.sh` reads ("Running on another cluster").
+- `hpc/env_build.sh`, `hpc/python.sh`, `hpc/requirements-lock.txt`, `hpc/env_stage.sh`, `hpc/scratch.sh`: the packed env, the Python it carries, its exact package versions and the node-local scratch every job uses.
 - `stable_af/model.py`: the published CNN (the Attia et al. 2019 network), 188,852 parameters; its variants with an age offset on the AF logit, with age-modulated feature maps and with a standardised (variance-pinned) AF logit; and the patient-level teacher (attention pooling over a patient's ECGs).
 - `stable_af/train_baseline.py`: standard cross-entropy training on one fold, checkpoint chosen on validation first-ECG AUROC.
 - `stable_af/objective.py`: the stable within-age objective on one batch of patients (cross-entropy, within-age ranking of patient mean scores, the stability term on same-patient pairs in ratio, additive, interval, tolerance, directed and soft-rank forms, distillation to the teacher's targets, and a within-age contrastive term on the network's features).

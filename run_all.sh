@@ -1,6 +1,8 @@
 #!/bin/bash
 # The one reproduction command. Run on the UTwente cluster login node from ~/projects/ecg-af-stable-score:
 #   bash code/run_all.sh
+# On another cluster than the University of Twente one, set the variables of code/hpc/cluster.sh first, e.g.
+#   GPU_PARTITION=gpu GPU_EXCLUDE= CPU_PARTITION=cpu SCRATCH_ROOT=/scratch bash code/run_all.sh
 # It checks the prerequisites and submits the whole pipeline as SLURM jobs in dependency order: the cohort; five
 # training seeds of standard training, the proposed objective, the ablation (patient batches without the stability
 # term), augmentation consistency, same-patient contrastive pretraining with its fine-tuning, and MC dropout on each
@@ -32,6 +34,8 @@ for f in "$MIMIC_ECG_DIR/record_list.csv" "$MIMIC_ECG_DIR/machine_measurements.c
 done
 export MIMIC_ECG_DIR MIMIC_IV_DIR
 cd "$PROJ"; mkdir -p logs
+source code/hpc/cluster.sh
+cluster_check gpu cpu python
 MODELS="$HOME/models/ecg-af-stable-score"
 METHOD="--mode additive --alpha 0 --beta 0.3 --report-test"
 SEEDS=(0 1 2 3 4)
@@ -40,7 +44,7 @@ RESUME="${RESUME:-0}"
 if [ "$RESUME" != 1 ]; then
   STAMP=$(date +%Y%m%d-%H%M%S)
   for d in data/*/; do
-    t=$(basename "$d"); case "$t" in ml4af|mimic|runs) continue ;; esac
+    [ -d "$d" ] || continue; t=$(basename "$d"); case "$t" in ml4af|mimic|runs) continue ;; esac
     mkdir -p "data/runs/$STAMP"; mv "data/$t" "data/runs/$STAMP/$t"
   done
   if [ -d "$MODELS" ]; then
@@ -64,7 +68,7 @@ train() {
   J=""
   if [ "$RESUME" = 1 ] && done_run "$t"; then echo "done already: $t"; return; fi
   local d=(); [ -n "$dep" ] && d=(--dependency=afterok:$dep)
-  J=$(env TAG="$t" FOLD_GROUPS="0 1 2 3 4" "$@" sbatch --parsable "${d[@]}" --array=0 --time=48:00:00 code/hpc/train.slurm)
+  J=$(env TAG="$t" FOLD_GROUPS="0 1 2 3 4" "$@" sbatch --parsable "${GPU_SBATCH[@]}" "${d[@]}" --array=0 --time=48:00:00 code/hpc/train.slurm)
   echo "submitted $t: job $J"
 }
 # deps <job ...>: the colon-joined non-empty job ids
@@ -73,12 +77,13 @@ deps() { local o=""; for j in "$@"; do [ -n "$j" ] && o="$o:$j"; done; echo "${o
 after() {
   local dep=$1 script=$2; shift 2
   local d=(); [ -n "$dep" ] && d=(--dependency=afterok:$dep)
-  env "$@" sbatch --parsable "${d[@]}" "code/hpc/$script"
+  local o=(${CPU_SBATCH[@]+"${CPU_SBATCH[@]}"}); grep -q "^#SBATCH --gres" "code/hpc/$script" && o=("${GPU_SBATCH[@]}")
+  env "$@" sbatch --parsable "${o[@]}" "${d[@]}" "code/hpc/$script"
 }
 
 COHORT=""
 if [ "$RESUME" = 1 ] && [ -f data/ml4af/index.parquet ]; then echo "done already: cohort"
-else COHORT=$(sbatch --parsable code/hpc/cohort.slurm); echo "submitted cohort job $COHORT"; fi
+else COHORT=$(sbatch --parsable ${CPU_SBATCH[@]+"${CPU_SBATCH[@]}"} code/hpc/cohort.slurm); echo "submitted cohort job $COHORT"; fi
 
 ALL=(); declare -A BASEJOB; SCORED=()
 for s in "${SEEDS[@]}"; do
@@ -132,11 +137,11 @@ CALIB=$(after "$TRAINED" arms.slurm SPECS="calibrate:baseline calibrate:stable_a
 echo "submitted swing job $SWING, comparison job $COMPARE, calibration job $CALIB"
 MIMIC=""
 if [ "$RESUME" = 1 ] && [ -f data/mimic/index.parquet ]; then echo "done already: MIMIC cohort"
-else MIMIC=$(sbatch --parsable code/hpc/mimic.slurm); echo "submitted MIMIC cohort job $MIMIC"; fi
+else MIMIC=$(sbatch --parsable ${CPU_SBATCH[@]+"${CPU_SBATCH[@]}"} code/hpc/mimic.slurm); echo "submitted MIMIC cohort job $MIMIC"; fi
 SCORE=$(after "$(deps "$COHORT" "$MIMIC" "${SCORED[@]}")" mimic_score.slurm \
   TAGS="$(seedlist baseline | tr ',' ' ') $(seedlist stable_add_b0.3 | tr ',' ' ')")
 EXTERNAL=$(after "$SCORE" external.slurm A_TAGS="$(seedlist stable_add_b0.3 | tr ',' ' ')" B_TAGS="$(seedlist baseline | tr ',' ' ')")
 SUBGROUPS=$(after "$SCORE" subgroups.slurm A_TAGS="$(seedlist stable_add_b0.3 | tr ',' ' ')" B_TAGS="$(seedlist baseline | tr ',' ' ')")
 echo "submitted MIMIC scoring job $SCORE, external validation job $EXTERNAL and the job by sex $SUBGROUPS"
-REPORT=$(sbatch --parsable --dependency=afterok:$SWING:$COMPARE:$CALIB:$EXTERNAL:$SUBGROUPS code/hpc/report.slurm)
+REPORT=$(sbatch --parsable ${CPU_SBATCH[@]+"${CPU_SBATCH[@]}"} --dependency=afterok:$SWING:$COMPARE:$CALIB:$EXTERNAL:$SUBGROUPS code/hpc/report.slurm)
 echo "submitted figures and tables job $REPORT"
